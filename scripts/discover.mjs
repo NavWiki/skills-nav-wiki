@@ -6,12 +6,6 @@ import yaml from 'js-yaml';
 const TOPICS = [
   'claude-skill',
   'claude-skills',
-  'agent-skill',
-  'agent-skills',
-  'ai-skill',
-  'ai-skills',
-  'skills',
-  'skill',
 ];
 
 const MAX_PAGES = parseInt(process.env.MAX_PAGES || '10', 10);
