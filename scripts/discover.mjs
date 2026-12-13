@@ -14,9 +14,62 @@ const TOPICS = [
   'skill',
 ];
 
-const MAX_PAGES = parseInt(process.env.MAX_PAGES || '10', 10);
-const MAX_RETRY_WAIT_MS = 5 * 60 * 1000; // 等待超过 5 分钟视为配额耗尽，不再硬等
+const MAX_PAGES = parseInt(process.env.MAX_PAGES || '1', 10);
+const MAX_RETRY_WAIT_MS = 5 * 60 * 1000;
 
+// ============ 发现策略 ============
+// 每个策略返回 { q: string, sort: 'stars' | 'updated' }。
+// 每轮随机选一个（排除上一轮用过的），多轮下来从不同角度覆盖仓库空间。
+function daysAgo(n) {
+  const d = new Date();
+  d.setDate(d.getDate() - n);
+  return d.toISOString().split('T')[0];
+}
+
+const STRATEGIES = [
+  {
+    name: 'updated-recent',
+    desc: '最近 30 天有 push 的仓库，按更新时间排序',
+    buildQuery: (topic) => ({
+      q: `topic:${topic} pushed:>${daysAgo(30)}`,
+      sort: 'updated',
+    }),
+  },
+  {
+    name: 'created-recent',
+    desc: '最近 90 天创建的仓库，按 star 排序',
+    buildQuery: (topic) => ({
+      q: `topic:${topic} created:>${daysAgo(90)}`,
+      sort: 'stars',
+    }),
+  },
+  {
+    name: 'stars-low',
+    desc: '星标 0–50 区间，按更新时间排序',
+    buildQuery: (topic) => ({
+      q: `topic:${topic} stars:0..50`,
+      sort: 'updated',
+    }),
+  },
+  {
+    name: 'stars-mid',
+    desc: '星标 51–500 区间，按更新时间排序',
+    buildQuery: (topic) => ({
+      q: `topic:${topic} stars:51..500`,
+      sort: 'updated',
+    }),
+  },
+  {
+    name: 'default-stars',
+    desc: '默认按 star 排序（兜底，抓头部高星仓库）',
+    buildQuery: (topic) => ({
+      q: `topic:${topic}`,
+      sort: 'stars',
+    }),
+  },
+];
+
+// ============ 基础设置 ============
 const TOKEN = process.env.GITHUB_TOKEN;
 if (!TOKEN) {
   console.error('GITHUB_TOKEN is required');
@@ -33,7 +86,6 @@ const HEADERS = {
 
 const DB_PATH = path.join('data', 'skills.db');
 fs.mkdirSync('data', { recursive: true });
-
 const db = new Database(DB_PATH);
 
 db.exec(`
@@ -82,17 +134,21 @@ db.exec(`
   );
 `);
 
+// crawl_runs 加 strategy 列（旧库自动补，新库无需改建表）
+{
+  const cols = db.prepare(`PRAGMA table_info(crawl_runs)`).all().map((c) => c.name);
+  if (!cols.includes('strategy')) {
+    db.exec(`ALTER TABLE crawl_runs ADD COLUMN strategy TEXT;`);
+    console.log('[migrate] added crawl_runs.strategy');
+  }
+}
+
 let ftsEnabled = true;
 try {
   db.exec(`
     CREATE VIRTUAL TABLE IF NOT EXISTS skills_fts USING fts5(
-      id UNINDEXED,
-      name,
-      description,
-      topics,
-      content='skills',
-      content_rowid='rowid',
-      tokenize='trigram'
+      id UNINDEXED, name, description, topics,
+      content='skills', content_rowid='rowid', tokenize='trigram'
     );
   `);
 } catch (err) {
@@ -130,7 +186,6 @@ async function ghFetch(url) {
       else if (remaining === '0' && reset) {
         waitMs = Math.max(0, parseInt(reset, 10) * 1000 - Date.now()) + 2000;
       }
-      // 需要等待超过 5 分钟，说明是小时级配额耗尽，直接抛出让主流程优雅退出
       if (waitMs > MAX_RETRY_WAIT_MS) throw new RateLimitError(waitMs);
       console.warn(`[rate] ${res.status}, waiting ${Math.round(waitMs / 1000)}s`);
       await sleep(waitMs);
@@ -142,11 +197,12 @@ async function ghFetch(url) {
   return null;
 }
 
-async function searchTopic(topic) {
+// ============ 搜索：接受策略 ============
+async function searchTopic(topic, strategy) {
+  const { q, sort } = strategy.buildQuery(topic);
   const repos = [];
   for (let page = 1; page <= MAX_PAGES; page++) {
-    const q = encodeURIComponent(`topic:${topic}`);
-    const url = `${API}/search/repositories?q=${q}&sort=stars&order=desc&per_page=100&page=${page}`;
+    const url = `${API}/search/repositories?q=${encodeURIComponent(q)}&sort=${sort}&order=desc&per_page=100&page=${page}`;
     const res = await ghFetch(url);
     if (!res) break;
     let data;
@@ -213,24 +269,14 @@ const upsertSkill = db.prepare(`
     @zip_url, @frontmatter, @matched_topics, @created_at, @pushed_at, @fetched_at
   )
   ON CONFLICT(id) DO UPDATE SET
-    name = excluded.name,
-    description = excluded.description,
-    stars = excluded.stars,
-    forks = excluded.forks,
-    size_kb = excluded.size_kb,
-    topics = excluded.topics,
-    language = excluded.language,
-    license = excluded.license,
-    default_branch = excluded.default_branch,
-    repo_url = excluded.repo_url,
-    skill_md_url = excluded.skill_md_url,
-    readme_url = excluded.readme_url,
-    zip_url = excluded.zip_url,
-    frontmatter = excluded.frontmatter,
-    matched_topics = excluded.matched_topics,
-    created_at = excluded.created_at,
-    pushed_at = excluded.pushed_at,
-    fetched_at = excluded.fetched_at
+    name = excluded.name, description = excluded.description,
+    stars = excluded.stars, forks = excluded.forks, size_kb = excluded.size_kb,
+    topics = excluded.topics, language = excluded.language, license = excluded.license,
+    default_branch = excluded.default_branch, repo_url = excluded.repo_url,
+    skill_md_url = excluded.skill_md_url, readme_url = excluded.readme_url,
+    zip_url = excluded.zip_url, frontmatter = excluded.frontmatter,
+    matched_topics = excluded.matched_topics, created_at = excluded.created_at,
+    pushed_at = excluded.pushed_at, fetched_at = excluded.fetched_at
 `);
 
 const getSeen = db.prepare('SELECT has_skill_md, pushed_at FROM seen WHERE full_name = ?');
@@ -244,19 +290,36 @@ const upsertSeen = db.prepare(`
 `);
 const skillExists = db.prepare('SELECT 1 FROM skills WHERE id = ?');
 const deleteSkill = db.prepare('DELETE FROM skills WHERE id = ?');
+const getLastStrategy = db.prepare(
+  `SELECT strategy FROM crawl_runs WHERE strategy IS NOT NULL ORDER BY id DESC LIMIT 1`
+);
+
+// ============ 选择策略：随机，排除上一轮用过的 ============
+function pickStrategy() {
+  const last = getLastStrategy.get()?.strategy;
+  const pool = STRATEGIES.filter((s) => s.name !== last);
+  const candidates = pool.length > 0 ? pool : STRATEGIES;
+  const picked = candidates[Math.floor(Math.random() * candidates.length)];
+  return { picked, last };
+}
 
 async function main() {
   const startedAt = new Date().toISOString();
+  const { picked: strategy, last: lastStrategy } = pickStrategy();
+
   console.log(`[start] ${startedAt}`);
   console.log(`[topics] ${TOPICS.join(', ')}`);
   console.log(`[pages] MAX_PAGES=${MAX_PAGES}`);
+  console.log(`[strategy] ${strategy.name} — ${strategy.desc}` + (lastStrategy ? ` (last: ${lastStrategy})` : ''));
 
   const repoMap = new Map();
   let rateLimited = false;
 
   try {
     for (const topic of TOPICS) {
-      const repos = await searchTopic(topic);
+      const sample = strategy.buildQuery(topic);
+      console.log(`[query] topic:${topic} => q="${sample.q}" sort=${sample.sort}`);
+      const repos = await searchTopic(topic, strategy);
       console.log(`[search] topic:${topic} => ${repos.length}`);
       for (const r of repos) {
         if (!r || !r.full_name) continue;
@@ -293,7 +356,6 @@ async function main() {
         const cached = getSeen.get(fullName);
         const unchanged =
           cached && cached.pushed_at && repo.pushed_at && cached.pushed_at === repo.pushed_at;
-        // 只跳过「确认有」和「确认无」且仓库未更新的；-1 表示上轮未检查完，重试
         if (unchanged && cached.has_skill_md !== -1) continue;
 
         const existed = !!skillExists.get(fullName);
@@ -376,20 +438,21 @@ async function main() {
   }
 
   db.prepare(`
-    INSERT INTO crawl_runs (started_at, finished_at, topics, found, new_added, errors)
-    VALUES (?, ?, ?, ?, ?, ?)
+    INSERT INTO crawl_runs (started_at, finished_at, topics, found, new_added, errors, strategy)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
   `).run(
     startedAt,
     new Date().toISOString(),
     JSON.stringify(TOPICS),
     repoMap.size,
     newAdded,
-    errors
+    errors,
+    strategy.name
   );
 
   const total = db.prepare('SELECT COUNT(*) AS c FROM skills').get().c;
   console.log(
-    `[done] rateLimited=${rateLimited} checked=${checked} new=${newAdded} updated=${updated} errors=${errors} total=${total}`
+    `[done] strategy=${strategy.name} rateLimited=${rateLimited} checked=${checked} new=${newAdded} updated=${updated} errors=${errors} total=${total}`
   );
 
   db.close();
