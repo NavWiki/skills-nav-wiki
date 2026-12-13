@@ -31,17 +31,45 @@ jobs:
       - name: Run crawler
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          MAX_PAGES: '1'
+          MAX_PAGES: '3'
         run: node scripts/discover.mjs
 
       - name: Commit database
+        id: commit
         run: |
           git config user.name "skills-bot"
           git config user.email "skills-bot@users.noreply.github.com"
           git add data/skills.db
           if git diff --cached --quiet; then
             echo "No changes to commit"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             git commit -m "chore: update skills.db [skip ci]"
             git push
+            # 记录本次新提交的 SHA（注意：不是 $GITHUB_SHA，那是本次运行检出的父提交）
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           fi
+
+      # 推送成功后，调用站点 webhook 触发即时同步。
+      # 需在仓库 Secrets 配置 SYNC_WEBHOOK_URL 与 SYNC_WEBHOOK_SECRET。
+      - name: Trigger site sync (webhook)
+        if: steps.commit.outputs.changed == 'true'
+        continue-on-error: true
+        env:
+          SYNC_WEBHOOK_URL: ${{ secrets.SYNC_WEBHOOK_URL }}
+          SYNC_WEBHOOK_SECRET: ${{ secrets.SYNC_WEBHOOK_SECRET }}
+        run: |
+          if [ -z "$SYNC_WEBHOOK_URL" ] || [ -z "$SYNC_WEBHOOK_SECRET" ]; then
+            echo "未配置 SYNC_WEBHOOK_URL / SYNC_WEBHOOK_SECRET，跳过 webhook 触发"
+            exit 0
+          fi
+          SHA="${{ steps.commit.outputs.sha }}"
+          body=$(printf '{"event":"push","ref":"refs/heads/main","after":"%s","source":"github-actions"}' "$SHA")
+          sig="sha256=$(printf '%s' "$body" | openssl dgst -sha256 -hmac "$SYNC_WEBHOOK_SECRET" -r | awk '{print $1}')"
+          echo "POST $SYNC_WEBHOOK_URL (commit $SHA)"
+          curl -fsS --max-time 30 -X POST "$SYNC_WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            -H "X-GitHub-Event: push" \
+            -H "X-Hub-Signature-256: $sig" \
+            --data-binary "$body"
