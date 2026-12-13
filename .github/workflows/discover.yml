@@ -31,7 +31,7 @@ jobs:
       - name: Run crawler
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          MAX_PAGES: '3'
+          MAX_PAGES: '1'
         run: node scripts/discover.mjs
 
       - name: Commit database
