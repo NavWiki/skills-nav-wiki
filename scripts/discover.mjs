@@ -1,0 +1,332 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+import yaml from 'js-yaml';
+
+const TOPICS = [
+  'claude-skill',
+  'claude-skills',
+  'agent-skill',
+  'agent-skills',
+  'ai-skill',
+  'ai-skills',
+];
+
+const TOKEN = process.env.GITHUB_TOKEN;
+if (!TOKEN) {
+  console.error('GITHUB_TOKEN is required');
+  process.exit(1);
+}
+
+const API = 'https://api.github.com';
+const HEADERS = {
+  Authorization: `Bearer ${TOKEN}`,
+  Accept: 'application/vnd.github+json',
+  'X-GitHub-Api-Version': '2022-11-28',
+  'User-Agent': 'skills-nav-crawler',
+};
+
+const DB_PATH = path.join('data', 'skills.db');
+fs.mkdirSync('data', { recursive: true });
+
+const db = new Database(DB_PATH);
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS skills (
+    id              TEXT PRIMARY KEY,
+    name            TEXT NOT NULL,
+    description     TEXT,
+    owner           TEXT NOT NULL,
+    repo            TEXT NOT NULL,
+    stars           INTEGER DEFAULT 0,
+    forks           INTEGER DEFAULT 0,
+    topics          TEXT,
+    language        TEXT,
+    license         TEXT,
+    default_branch  TEXT,
+    repo_url        TEXT,
+    skill_md_url    TEXT,
+    frontmatter     TEXT,
+    matched_topics  TEXT,
+    created_at      TEXT,
+    pushed_at       TEXT,
+    fetched_at      TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_skills_stars  ON skills(stars DESC);
+  CREATE INDEX IF NOT EXISTS idx_skills_pushed ON skills(pushed_at DESC);
+
+  CREATE TABLE IF NOT EXISTS seen (
+    full_name     TEXT PRIMARY KEY,
+    has_skill_md  INTEGER NOT NULL,
+    checked_at    TEXT NOT NULL,
+    pushed_at     TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS crawl_runs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at  TEXT NOT NULL,
+    finished_at TEXT,
+    topics      TEXT,
+    found       INTEGER,
+    new_added   INTEGER,
+    errors      INTEGER
+  );
+`);
+
+let ftsEnabled = true;
+try {
+  db.exec(`
+    CREATE VIRTUAL TABLE IF NOT EXISTS skills_fts USING fts5(
+      id UNINDEXED,
+      name,
+      description,
+      topics,
+      content='skills',
+      content_rowid='rowid',
+      tokenize='trigram'
+    );
+  `);
+} catch (err) {
+  ftsEnabled = false;
+  console.warn('[fts] FTS5 disabled:', err.message);
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function ghFetch(url) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    let res;
+    try {
+      res = await fetch(url, { headers: HEADERS });
+    } catch (err) {
+      console.warn(`[net] ${err.message}, retrying...`);
+      await sleep(3000);
+      continue;
+    }
+    if (res.ok) return res;
+    if (res.status === 404) return null;
+    if (res.status === 403 || res.status === 429) {
+      const retryAfter = res.headers.get('retry-after');
+      const reset = res.headers.get('x-ratelimit-reset');
+      const remaining = res.headers.get('x-ratelimit-remaining');
+      let waitMs = 5000;
+      if (retryAfter) waitMs = parseInt(retryAfter, 10) * 1000;
+      else if (remaining === '0' && reset) {
+        waitMs = Math.max(0, parseInt(reset, 10) * 1000 - Date.now()) + 2000;
+      }
+      waitMs = Math.min(waitMs, 90000);
+      console.warn(`[rate] ${res.status}, waiting ${Math.round(waitMs / 1000)}s`);
+      await sleep(waitMs);
+      continue;
+    }
+    console.warn(`[http] ${res.status} ${url}`);
+    return null;
+  }
+  return null;
+}
+
+async function searchTopic(topic) {
+  const repos = [];
+  for (let page = 1; page <= 10; page++) {
+    const q = encodeURIComponent(`topic:${topic}`);
+    const url = `${API}/search/repositories?q=${q}&sort=stars&order=desc&per_page=100&page=${page}`;
+    const res = await ghFetch(url);
+    if (!res) break;
+    let data;
+    try {
+      data = await res.json();
+    } catch {
+      break;
+    }
+    const items = Array.isArray(data.items) ? data.items : [];
+    if (items.length === 0) break;
+    repos.push(...items);
+    if (items.length < 100) break;
+    await sleep(2200);
+  }
+  return repos;
+}
+
+async function fetchSkillMd(owner, repo) {
+  const url = `${API}/repos/${owner}/${repo}/contents/SKILL.md`;
+  const res = await ghFetch(url);
+  if (!res) return null;
+  let data;
+  try {
+    data = await res.json();
+  } catch {
+    return null;
+  }
+  if (data.type !== 'file' || typeof data.content !== 'string') return null;
+  return Buffer.from(data.content, 'base64').toString('utf-8');
+}
+
+function parseFrontmatter(md) {
+  const m = md.match(/^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/);
+  if (!m) return {};
+  try {
+    const data = yaml.load(m[1]);
+    return data && typeof data === 'object' ? data : {};
+  } catch {
+    return {};
+  }
+}
+
+const upsertSkill = db.prepare(`
+  INSERT INTO skills (
+    id, name, description, owner, repo, stars, forks, topics, language,
+    license, default_branch, repo_url, skill_md_url, frontmatter,
+    matched_topics, created_at, pushed_at, fetched_at
+  ) VALUES (
+    @id, @name, @description, @owner, @repo, @stars, @forks, @topics, @language,
+    @license, @default_branch, @repo_url, @skill_md_url, @frontmatter,
+    @matched_topics, @created_at, @pushed_at, @fetched_at
+  )
+  ON CONFLICT(id) DO UPDATE SET
+    name = excluded.name,
+    description = excluded.description,
+    stars = excluded.stars,
+    forks = excluded.forks,
+    topics = excluded.topics,
+    language = excluded.language,
+    license = excluded.license,
+    default_branch = excluded.default_branch,
+    repo_url = excluded.repo_url,
+    skill_md_url = excluded.skill_md_url,
+    frontmatter = excluded.frontmatter,
+    matched_topics = excluded.matched_topics,
+    created_at = excluded.created_at,
+    pushed_at = excluded.pushed_at,
+    fetched_at = excluded.fetched_at
+`);
+
+const getSeen = db.prepare('SELECT has_skill_md, pushed_at FROM seen WHERE full_name = ?');
+const upsertSeen = db.prepare(`
+  INSERT INTO seen (full_name, has_skill_md, checked_at, pushed_at)
+  VALUES (?, ?, ?, ?)
+  ON CONFLICT(full_name) DO UPDATE SET
+    has_skill_md = excluded.has_skill_md,
+    checked_at = excluded.checked_at,
+    pushed_at = excluded.pushed_at
+`);
+const skillExists = db.prepare('SELECT 1 FROM skills WHERE id = ?');
+const deleteSkill = db.prepare('DELETE FROM skills WHERE id = ?');
+
+async function main() {
+  const startedAt = new Date().toISOString();
+  console.log(`[start] ${startedAt}`);
+  console.log(`[topics] ${TOPICS.join(', ')}`);
+
+  const repoMap = new Map();
+  for (const topic of TOPICS) {
+    const repos = await searchTopic(topic);
+    console.log(`[search] topic:${topic} => ${repos.length}`);
+    for (const r of repos) {
+      if (!r || !r.full_name) continue;
+      if (!repoMap.has(r.full_name)) {
+        repoMap.set(r.full_name, { repo: r, matched_topics: [topic] });
+      } else {
+        repoMap.get(r.full_name).matched_topics.push(topic);
+      }
+    }
+  }
+  console.log(`[search] unique repos => ${repoMap.size}`);
+
+  let newAdded = 0;
+  let updated = 0;
+  let errors = 0;
+  let checked = 0;
+
+  for (const [fullName, entry] of repoMap) {
+    const [owner, name] = fullName.split('/');
+    if (!owner || !name) continue;
+    const repo = entry.repo;
+    const cached = getSeen.get(fullName);
+    const unchanged =
+      cached && cached.pushed_at && repo.pushed_at && cached.pushed_at === repo.pushed_at;
+
+    if (unchanged) continue;
+
+    const existed = !!skillExists.get(fullName);
+    const md = await fetchSkillMd(owner, name);
+    checked++;
+    upsertSeen.run(fullName, md ? 1 : 0, new Date().toISOString(), repo.pushed_at || null);
+    await sleep(120);
+
+    if (!md) {
+      if (existed) {
+        deleteSkill.run(fullName);
+        console.log(`[remove] ${fullName}`);
+      }
+      continue;
+    }
+
+    const fm = parseFrontmatter(md);
+    const record = {
+      id: fullName,
+      name: String(fm.name || repo.name || name),
+      description: String(fm.description || repo.description || ''),
+      owner,
+      repo: name,
+      stars: repo.stargazers_count || 0,
+      forks: repo.forks_count || 0,
+      topics: JSON.stringify(repo.topics || []),
+      language: repo.language || null,
+      license: repo.license?.spdx_id || null,
+      default_branch: repo.default_branch || 'main',
+      repo_url: repo.html_url,
+      skill_md_url: `https://raw.githubusercontent.com/${fullName}/${repo.default_branch || 'main'}/SKILL.md`,
+      frontmatter: JSON.stringify(fm),
+      matched_topics: JSON.stringify(entry.matched_topics),
+      created_at: repo.created_at || null,
+      pushed_at: repo.pushed_at || null,
+      fetched_at: new Date().toISOString(),
+    };
+
+    try {
+      upsertSkill.run(record);
+      if (existed) updated++;
+      else newAdded++;
+    } catch (err) {
+      errors++;
+      console.warn(`[db] ${fullName}: ${err.message}`);
+    }
+  }
+
+  if (ftsEnabled) {
+    try {
+      db.exec(`INSERT INTO skills_fts(skills_fts) VALUES('rebuild');`);
+      console.log('[fts] rebuilt');
+    } catch (err) {
+      console.warn('[fts] rebuild failed:', err.message);
+    }
+  }
+
+  db.prepare(`
+    INSERT INTO crawl_runs (started_at, finished_at, topics, found, new_added, errors)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(
+    startedAt,
+    new Date().toISOString(),
+    JSON.stringify(TOPICS),
+    repoMap.size,
+    newAdded,
+    errors
+  );
+
+  const total = db.prepare('SELECT COUNT(*) AS c FROM skills').get().c;
+  console.log(
+    `[done] checked=${checked} new=${newAdded} updated=${updated} errors=${errors} total=${total}`
+  );
+
+  db.close();
+}
+
+main().catch((err) => {
+  console.error('[fatal]', err);
+  try {
+    db.close();
+  } catch {}
+  process.exit(1);
+});
