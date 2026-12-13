@@ -1,0 +1,13 @@
+{
+  "name": "skills-nav-crawler",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "discover": "node scripts/discover.mjs"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.0.0",
+    "js-yaml": "^4.1.0"
+  }
+}
