@@ -14,6 +14,9 @@ const TOPICS = [
   'skill',
 ];
 
+const MAX_PAGES = parseInt(process.env.MAX_PAGES || '10', 10);
+const MAX_RETRY_WAIT_MS = 5 * 60 * 1000; // 等待超过 5 分钟视为配额耗尽，不再硬等
+
 const TOKEN = process.env.GITHUB_TOKEN;
 if (!TOKEN) {
   console.error('GITHUB_TOKEN is required');
@@ -99,6 +102,13 @@ try {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+class RateLimitError extends Error {
+  constructor(waitMs) {
+    super(`rate limited, reset in ${Math.round(waitMs / 1000)}s`);
+    this.waitMs = waitMs;
+  }
+}
+
 async function ghFetch(url) {
   for (let attempt = 0; attempt < 4; attempt++) {
     let res;
@@ -120,7 +130,8 @@ async function ghFetch(url) {
       else if (remaining === '0' && reset) {
         waitMs = Math.max(0, parseInt(reset, 10) * 1000 - Date.now()) + 2000;
       }
-      waitMs = Math.min(waitMs, 90000);
+      // 需要等待超过 5 分钟，说明是小时级配额耗尽，直接抛出让主流程优雅退出
+      if (waitMs > MAX_RETRY_WAIT_MS) throw new RateLimitError(waitMs);
       console.warn(`[rate] ${res.status}, waiting ${Math.round(waitMs / 1000)}s`);
       await sleep(waitMs);
       continue;
@@ -133,7 +144,7 @@ async function ghFetch(url) {
 
 async function searchTopic(topic) {
   const repos = [];
-  for (let page = 1; page <= 10; page++) {
+  for (let page = 1; page <= MAX_PAGES; page++) {
     const q = encodeURIComponent(`topic:${topic}`);
     const url = `${API}/search/repositories?q=${q}&sort=stars&order=desc&per_page=100&page=${page}`;
     const res = await ghFetch(url);
@@ -148,7 +159,7 @@ async function searchTopic(topic) {
     if (items.length === 0) break;
     repos.push(...items);
     if (items.length < 100) break;
-    await sleep(2200);
+    await sleep(2500);
   }
   return repos;
 }
@@ -238,93 +249,120 @@ async function main() {
   const startedAt = new Date().toISOString();
   console.log(`[start] ${startedAt}`);
   console.log(`[topics] ${TOPICS.join(', ')}`);
+  console.log(`[pages] MAX_PAGES=${MAX_PAGES}`);
 
   const repoMap = new Map();
-  for (const topic of TOPICS) {
-    const repos = await searchTopic(topic);
-    console.log(`[search] topic:${topic} => ${repos.length}`);
-    for (const r of repos) {
-      if (!r || !r.full_name) continue;
-      if (!repoMap.has(r.full_name)) {
-        repoMap.set(r.full_name, { repo: r, matched_topics: [topic] });
-      } else {
-        repoMap.get(r.full_name).matched_topics.push(topic);
+  let rateLimited = false;
+
+  try {
+    for (const topic of TOPICS) {
+      const repos = await searchTopic(topic);
+      console.log(`[search] topic:${topic} => ${repos.length}`);
+      for (const r of repos) {
+        if (!r || !r.full_name) continue;
+        if (!repoMap.has(r.full_name)) {
+          repoMap.set(r.full_name, { repo: r, matched_topics: [topic] });
+        } else {
+          repoMap.get(r.full_name).matched_topics.push(topic);
+        }
       }
     }
+    console.log(`[search] unique repos => ${repoMap.size}`);
+  } catch (err) {
+    if (err instanceof RateLimitError) {
+      console.warn(`[stop] search phase hit rate limit: ${err.message}`);
+      console.warn(`[stop] saving partial results from ${repoMap.size} repos`);
+      rateLimited = true;
+    } else {
+      throw err;
+    }
   }
-  console.log(`[search] unique repos => ${repoMap.size}`);
 
   let newAdded = 0;
   let updated = 0;
   let errors = 0;
   let checked = 0;
 
-  for (const [fullName, entry] of repoMap) {
-    const [owner, name] = fullName.split('/');
-    if (!owner || !name) continue;
-    const repo = entry.repo;
+  if (!rateLimited) {
+    try {
+      for (const [fullName, entry] of repoMap) {
+        const [owner, name] = fullName.split('/');
+        if (!owner || !name) continue;
+        const repo = entry.repo;
 
-    const cached = getSeen.get(fullName);
-    const unchanged =
-      cached && cached.pushed_at && repo.pushed_at && cached.pushed_at === repo.pushed_at;
-    if (unchanged) continue;
+        const cached = getSeen.get(fullName);
+        const unchanged =
+          cached && cached.pushed_at && repo.pushed_at && cached.pushed_at === repo.pushed_at;
+        // 只跳过「确认有」和「确认无」且仓库未更新的；-1 表示上轮未检查完，重试
+        if (unchanged && cached.has_skill_md !== -1) continue;
 
-    const existed = !!skillExists.get(fullName);
-    const md = await fetchSkillMd(owner, name);
-    checked++;
-    upsertSeen.run(fullName, md ? 1 : 0, new Date().toISOString(), repo.pushed_at || null);
-    await sleep(120);
+        const existed = !!skillExists.get(fullName);
+        const md = await fetchSkillMd(owner, name);
+        checked++;
+        upsertSeen.run(fullName, md ? 1 : 0, new Date().toISOString(), repo.pushed_at || null);
+        await sleep(120);
 
-    if (!md) {
-      if (existed) {
-        deleteSkill.run(fullName);
-        console.log(`[remove] ${fullName}`);
+        if (!md) {
+          if (existed) {
+            deleteSkill.run(fullName);
+            console.log(`[remove] ${fullName}`);
+          }
+          continue;
+        }
+
+        const fm = parseFrontmatter(md);
+        const branch = repo.default_branch || 'main';
+
+        let readmeUrl = null;
+        try {
+          readmeUrl = await fetchReadmeUrl(owner, name);
+        } catch (err) {
+          if (err instanceof RateLimitError) throw err;
+          console.warn(`[readme] ${fullName}: ${err.message}`);
+        }
+        await sleep(120);
+
+        const record = {
+          id: fullName,
+          name: String(fm.name || repo.name || name),
+          description: String(fm.description || repo.description || ''),
+          owner,
+          repo: name,
+          stars: repo.stargazers_count || 0,
+          forks: repo.forks_count || 0,
+          size_kb: repo.size || 0,
+          topics: JSON.stringify(repo.topics || []),
+          language: repo.language || null,
+          license: repo.license?.spdx_id || null,
+          default_branch: branch,
+          repo_url: repo.html_url,
+          skill_md_url: `https://raw.githubusercontent.com/${fullName}/${branch}/SKILL.md`,
+          readme_url: readmeUrl,
+          zip_url: `https://github.com/${fullName}/archive/refs/heads/${branch}.zip`,
+          frontmatter: JSON.stringify(fm),
+          matched_topics: JSON.stringify(entry.matched_topics),
+          created_at: repo.created_at || null,
+          pushed_at: repo.pushed_at || null,
+          fetched_at: new Date().toISOString(),
+        };
+
+        try {
+          upsertSkill.run(record);
+          if (existed) updated++;
+          else newAdded++;
+        } catch (err) {
+          errors++;
+          console.warn(`[db] ${fullName}: ${err.message}`);
+        }
       }
-      continue;
-    }
-
-    const fm = parseFrontmatter(md);
-    const branch = repo.default_branch || 'main';
-
-    let readmeUrl = null;
-    try {
-      readmeUrl = await fetchReadmeUrl(owner, name);
     } catch (err) {
-      console.warn(`[readme] ${fullName}: ${err.message}`);
-    }
-    await sleep(120);
-
-    const record = {
-      id: fullName,
-      name: String(fm.name || repo.name || name),
-      description: String(fm.description || repo.description || ''),
-      owner,
-      repo: name,
-      stars: repo.stargazers_count || 0,
-      forks: repo.forks_count || 0,
-      size_kb: repo.size || 0,
-      topics: JSON.stringify(repo.topics || []),
-      language: repo.language || null,
-      license: repo.license?.spdx_id || null,
-      default_branch: branch,
-      repo_url: repo.html_url,
-      skill_md_url: `https://raw.githubusercontent.com/${fullName}/${branch}/SKILL.md`,
-      readme_url: readmeUrl,
-      zip_url: `https://github.com/${fullName}/archive/refs/heads/${branch}.zip`,
-      frontmatter: JSON.stringify(fm),
-      matched_topics: JSON.stringify(entry.matched_topics),
-      created_at: repo.created_at || null,
-      pushed_at: repo.pushed_at || null,
-      fetched_at: new Date().toISOString(),
-    };
-
-    try {
-      upsertSkill.run(record);
-      if (existed) updated++;
-      else newAdded++;
-    } catch (err) {
-      errors++;
-      console.warn(`[db] ${fullName}: ${err.message}`);
+      if (err instanceof RateLimitError) {
+        console.warn(`[stop] processing hit rate limit: ${err.message}`);
+        console.warn(`[stop] progress saved: checked=${checked}`);
+        rateLimited = true;
+      } else {
+        throw err;
+      }
     }
   }
 
@@ -351,7 +389,7 @@ async function main() {
 
   const total = db.prepare('SELECT COUNT(*) AS c FROM skills').get().c;
   console.log(
-    `[done] checked=${checked} new=${newAdded} updated=${updated} errors=${errors} total=${total}`
+    `[done] rateLimited=${rateLimited} checked=${checked} new=${newAdded} updated=${updated} errors=${errors} total=${total}`
   );
 
   db.close();
