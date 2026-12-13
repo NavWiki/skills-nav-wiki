@@ -10,6 +10,8 @@ const TOPICS = [
   'agent-skills',
   'ai-skill',
   'ai-skills',
+  'skills',
+  'skill',
 ];
 
 const TOKEN = process.env.GITHUB_TOKEN;
@@ -40,12 +42,15 @@ db.exec(`
     repo            TEXT NOT NULL,
     stars           INTEGER DEFAULT 0,
     forks           INTEGER DEFAULT 0,
+    size_kb         INTEGER DEFAULT 0,
     topics          TEXT,
     language        TEXT,
     license         TEXT,
     default_branch  TEXT,
     repo_url        TEXT,
     skill_md_url    TEXT,
+    readme_url      TEXT,
+    zip_url         TEXT,
     frontmatter     TEXT,
     matched_topics  TEXT,
     created_at      TEXT,
@@ -89,7 +94,7 @@ try {
   `);
 } catch (err) {
   ftsEnabled = false;
-  console.warn('[fts] FTS5 disabled:', err.message);
+  console.warn('[fts] FTS5 trigram unavailable:', err.message);
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -162,6 +167,19 @@ async function fetchSkillMd(owner, repo) {
   return Buffer.from(data.content, 'base64').toString('utf-8');
 }
 
+async function fetchReadmeUrl(owner, repo) {
+  const url = `${API}/repos/${owner}/${repo}/readme`;
+  const res = await ghFetch(url);
+  if (!res) return null;
+  let data;
+  try {
+    data = await res.json();
+  } catch {
+    return null;
+  }
+  return data && typeof data.download_url === 'string' ? data.download_url : null;
+}
+
 function parseFrontmatter(md) {
   const m = md.match(/^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/);
   if (!m) return {};
@@ -175,25 +193,28 @@ function parseFrontmatter(md) {
 
 const upsertSkill = db.prepare(`
   INSERT INTO skills (
-    id, name, description, owner, repo, stars, forks, topics, language,
-    license, default_branch, repo_url, skill_md_url, frontmatter,
-    matched_topics, created_at, pushed_at, fetched_at
+    id, name, description, owner, repo, stars, forks, size_kb, topics,
+    language, license, default_branch, repo_url, skill_md_url, readme_url,
+    zip_url, frontmatter, matched_topics, created_at, pushed_at, fetched_at
   ) VALUES (
-    @id, @name, @description, @owner, @repo, @stars, @forks, @topics, @language,
-    @license, @default_branch, @repo_url, @skill_md_url, @frontmatter,
-    @matched_topics, @created_at, @pushed_at, @fetched_at
+    @id, @name, @description, @owner, @repo, @stars, @forks, @size_kb, @topics,
+    @language, @license, @default_branch, @repo_url, @skill_md_url, @readme_url,
+    @zip_url, @frontmatter, @matched_topics, @created_at, @pushed_at, @fetched_at
   )
   ON CONFLICT(id) DO UPDATE SET
     name = excluded.name,
     description = excluded.description,
     stars = excluded.stars,
     forks = excluded.forks,
+    size_kb = excluded.size_kb,
     topics = excluded.topics,
     language = excluded.language,
     license = excluded.license,
     default_branch = excluded.default_branch,
     repo_url = excluded.repo_url,
     skill_md_url = excluded.skill_md_url,
+    readme_url = excluded.readme_url,
+    zip_url = excluded.zip_url,
     frontmatter = excluded.frontmatter,
     matched_topics = excluded.matched_topics,
     created_at = excluded.created_at,
@@ -242,10 +263,10 @@ async function main() {
     const [owner, name] = fullName.split('/');
     if (!owner || !name) continue;
     const repo = entry.repo;
+
     const cached = getSeen.get(fullName);
     const unchanged =
       cached && cached.pushed_at && repo.pushed_at && cached.pushed_at === repo.pushed_at;
-
     if (unchanged) continue;
 
     const existed = !!skillExists.get(fullName);
@@ -263,6 +284,16 @@ async function main() {
     }
 
     const fm = parseFrontmatter(md);
+    const branch = repo.default_branch || 'main';
+
+    let readmeUrl = null;
+    try {
+      readmeUrl = await fetchReadmeUrl(owner, name);
+    } catch (err) {
+      console.warn(`[readme] ${fullName}: ${err.message}`);
+    }
+    await sleep(120);
+
     const record = {
       id: fullName,
       name: String(fm.name || repo.name || name),
@@ -271,12 +302,15 @@ async function main() {
       repo: name,
       stars: repo.stargazers_count || 0,
       forks: repo.forks_count || 0,
+      size_kb: repo.size || 0,
       topics: JSON.stringify(repo.topics || []),
       language: repo.language || null,
       license: repo.license?.spdx_id || null,
-      default_branch: repo.default_branch || 'main',
+      default_branch: branch,
       repo_url: repo.html_url,
-      skill_md_url: `https://raw.githubusercontent.com/${fullName}/${repo.default_branch || 'main'}/SKILL.md`,
+      skill_md_url: `https://raw.githubusercontent.com/${fullName}/${branch}/SKILL.md`,
+      readme_url: readmeUrl,
+      zip_url: `https://github.com/${fullName}/archive/refs/heads/${branch}.zip`,
       frontmatter: JSON.stringify(fm),
       matched_topics: JSON.stringify(entry.matched_topics),
       created_at: repo.created_at || null,
