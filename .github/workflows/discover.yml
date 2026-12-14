@@ -2,7 +2,7 @@ name: Discover Skills
 
 on:
   schedule:
-    - cron: '0 */2 * * *'
+    - cron: '15 */2 * * *'
   workflow_dispatch:
 
 permissions:
